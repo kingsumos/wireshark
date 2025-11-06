@@ -30,6 +30,8 @@
 
 #include "config.h"
 
+#include "packet-tcp.h"
+
 #include <epan/packet.h>
 #include <epan/expert.h>
 #include <epan/etypes.h>
@@ -42,6 +44,8 @@ void proto_register_linx_tcp(void);
 void proto_reg_handoff_linx_tcp(void);
 
 static dissector_handle_t linx_handle;
+
+static bool linx_tcp_desegment = TRUE;
 
 static int proto_linx;
 static int proto_linx_tcp;
@@ -267,6 +271,14 @@ static const value_string linx_conn_cmd[] = {
 	{ CONN_ACK,         "Ack"},
 	{ 0,	NULL}
 };
+
+static unsigned
+get_linx_tcp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset _U_, void *data _U_)
+{
+	/* PDU len = 16-byte header + size field at offset+12 */
+	guint32 plen = tvb_get_ntohl(tvb, offset + 12);
+	return 16 + plen;
+}
 
 static int
 dissect_linx(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
@@ -831,10 +843,10 @@ proto_reg_handoff_linx(void)
 /************ TCP CM **************/
 
 static int
-dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
+dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
 	uint32_t dword;
-	int offset = 0;
+	guint offset = 0;
 	proto_item *ti, *ver_item, *msg_item;
 	proto_tree *linx_tcp_tree;
 	proto_tree *tcp_header_tree;
@@ -883,7 +895,7 @@ dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 	offset += 16;
 
 	if (type == 0x55) { /* UDATA */
-		dword = tvb_get_ntohl(tvb, 8);
+		dword = tvb_get_ntohl(tvb, 8);  /* dst from header */
 		if (dword == 0) { /* RLNH Message*/
 
 			dword = tvb_get_ntohl(tvb, offset);
@@ -909,45 +921,46 @@ dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 
 			switch (dword) {
 				case RLNH_LINK_ADDR:
+					/* No additional fields */
 					break;
 				case RLNH_QUERY_NAME:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_name, tvb, offset, -1, ENC_ASCII);
-					/*offset += tvb_strnlen(tvb, offset, -1);*/
+					offset += tvb_strnlen(tvb, offset, -1);
 					break;
 				case RLNH_PUBLISH:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_name, tvb, offset, -1, ENC_ASCII);
-					/*offset += tvb_strnlen(tvb, offset, -1);*/
+					offset += tvb_strnlen(tvb, offset, -1);
 					break;
 				case RLNH_UNPUBLISH:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
-					/*offset += 4;*/
+					offset += 4;
 					break;
 				case RLNH_UNPUBLISH_ACK:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
-					/*offset += 4;*/
+					offset += 4;
 					break;
 				case RLNH_INIT:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_version, tvb, offset, 4, ENC_BIG_ENDIAN);
 					rlnh_version = tvb_get_ntohl(tvb, offset);
-					/*offset += 4;*/
+					offset += 4;
 					break;
 				case RLNH_INIT_REPLY:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_status, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					if(rlnh_version > 1) {
 						proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_feat_neg_str, tvb, offset, -1, ENC_ASCII);
-						/*offset += tvb_strnlen(tvb, offset, -1);*/
+						offset += tvb_strnlen(tvb, offset, -1);
 					}
 					break;
 				case RLNH_PUBLISH_PEER:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_peer_linkaddr, tvb, offset, -1, ENC_BIG_ENDIAN);
-					/*offset += tvb_strnlen(tvb, offset, -1);*/
+					offset += tvb_strnlen(tvb, offset, -1);
 					break;
 				default:
 					/* No known Message type */
@@ -957,10 +970,35 @@ dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 		} else {
 			/* User payload */
 			payloadsize = size-offset;
-			if (payloadsize) {
+			if (payloadsize > 0) {  /* Handles zero-length */
 				proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payloadsize, ENC_NA);
+				offset += payloadsize;  /* Added: Advance to end */
 			}
 		}
+	}
+	/* For non-UDATA (e.g., CONN/PING/PONG), if size >0, add payload similarly */
+	else if (size > 16) {
+		payloadsize = size - offset;
+				proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payloadsize, ENC_NA);
+		offset += payloadsize;
+	}
+
+	/* Optional: Expert info if offset != tvb_reported_length(tvb) */
+	if (offset != tvb_reported_length(tvb)) {
+		expert_add_info_format(pinfo, ti, &ei_linx_tcp_rlnh_msg, "Dissection ended prematurely (offset=%u, len=%u)", offset, tvb_reported_length(tvb));
+	}
+	return tvb_captured_length(tvb);
+}
+
+static int
+dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
+{
+	if (linx_tcp_desegment && pinfo->can_desegment) {
+		tcp_dissect_pdus(tvb, pinfo, tree, linx_tcp_desegment, 0,
+						 get_linx_tcp_pdu_len, dissect_linx_tcp_pdu, NULL);
+	} else {
+		/* Fallback: Single-PDU mode (original behavior) */
+		dissect_linx_tcp_pdu(tvb, pinfo, tree, data);
 	}
 	return tvb_captured_length(tvb);
 }
@@ -1044,6 +1082,14 @@ proto_register_linx_tcp(void)
 	expert_module_t* expert_linx_tcp;
 
 	proto_linx_tcp = proto_register_protocol("ENEA LINX over TCP", "LINX/TCP", "linxtcp");
+
+	module_t *linx_tcp_module;
+	linx_tcp_module = prefs_register_protocol(proto_linx_tcp, proto_reg_handoff_linx_tcp);
+	prefs_register_bool_preference(linx_tcp_module, "desegment",
+								   "Reassemble LINX/TCP PDUs spanning multiple segments",
+								   "Reassemble fragmented LINX/TCP messages across TCP segments",
+								   &linx_tcp_desegment);
+
 	proto_register_field_array(proto_linx_tcp, hf, array_length(hf));
 	proto_register_subtree_array(ett, array_length(ett));
 	expert_linx_tcp = expert_register_protocol(proto_linx_tcp);
