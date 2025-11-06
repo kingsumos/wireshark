@@ -38,6 +38,9 @@
 #include <epan/tfs.h>
 #include <wsutil/array.h>
 
+//#define ws_debug_printf     printf
+#define ws_debug_printf(...)
+
 void proto_register_linx(void);
 void proto_reg_handoff_linx(void);
 void proto_register_linx_tcp(void);
@@ -848,15 +851,10 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 	int size;
 	int type;
 
+	ws_debug_printf("LINX/TCP PDU: entering frame %u, reported %u, captured %u\n", pinfo->num, tvb_reported_length(tvb), tvb_captured_length(tvb));
+
 	/* Clear out stuff in the info column */
 	col_clear(pinfo->cinfo, COL_INFO);
-
-	/* Safeguard: If not enough for header, skip dissection (deseg will handle) */
-	if (tvb_reported_length(tvb) < 16) {
-		col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
-		col_append_str(pinfo->cinfo, COL_INFO, "(partial header)");
-		return 0;  /* No dissection; let tcp_dissect_pdus retry */
-	}
 
 	/* Show name in protocol column */
 	col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
@@ -994,38 +992,58 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 	if (linx_tcp_desegment && offset != tvb_reported_length(tvb)) {
 		expert_add_info_format(pinfo, ti, &ei_linx_tcp_rlnh_msg, "Dissection ended prematurely (offset=%u, len=%u)", offset, tvb_reported_length(tvb));
 	}
+
+	ws_debug_printf("LINX/TCP PDU: entering frame %u, reported %u, captured %u\n", pinfo->num, tvb_reported_length(tvb), tvb_captured_length(tvb));
+
 	return tvb_captured_length(tvb);
 }
 
 static unsigned
 get_linx_tcp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset _U_, void *data _U_)
 {
+	ws_debug_printf("LINX/TCP len func: frame %u, avail %u, offset %d\n", pinfo->num, tvb_captured_length(tvb), offset);
 	guint avail = tvb_captured_length(tvb);
-	if (avail < 16) {
+	guint remaining = avail - offset;
+	ws_debug_printf("LINX/TCP len: remaining %u for frame %u\n", remaining, pinfo->num);
+	if (remaining < 16) {
 		/* Partial header: Force desegmentation until full header available */
+		ws_debug_printf("LINX/TCP len: partial, returning 16 for frame %u\n", pinfo->num);
 		return 16;
 	}
 	/* Full header: PDU len = 16 + size field at offset+12 */
 	guint32 plen = tvb_get_ntohl(tvb, offset + 12);
+	ws_debug_printf("LINX/TCP len: full, size %u, total %u for frame %u\n", plen, 16 + plen, pinfo->num);  /* New log */
 	return 16 + plen;
 }
 
 static int
 dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
+	ws_debug_printf("LINX/TCP: entering top-level frame %u, deseg %d, can_deseg %d\n", pinfo->num, linx_tcp_desegment, pinfo->can_desegment);
+
+	if (tvb_captured_length(tvb) < 16) {
+		col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
+		col_append_str(pinfo->cinfo, COL_INFO, "(partial header)");
+		ws_debug_printf("LINX/TCP: xommon guard for partial %u\n", pinfo->num);
+		return tvb_captured_length(tvb);
+	}
+
 	if (linx_tcp_desegment && pinfo->can_desegment) {
+		ws_debug_printf("LINX/TCP: calling tcp_dissect_pdus for frame %u\n", pinfo->num);
 		tcp_dissect_pdus(tvb, pinfo, tree, linx_tcp_desegment, 0,
 						 get_linx_tcp_pdu_len, dissect_linx_tcp_pdu, NULL);
 	} else {
 		/* Fallback: Single-PDU mode; guard partials */
-		if (tvb_reported_length(tvb) < 16) {
+		ws_debug_printf("LINX/TCP: fallback mode for frame %u\n", pinfo->num);
+		if (tvb_captured_length(tvb) < 16) {
 			col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
 			col_append_str(pinfo->cinfo, COL_INFO, "(partial header)");
-			return 0;
+			return tvb_captured_length(tvb);
 		}
 		/* Original behavior */
 		dissect_linx_tcp_pdu(tvb, pinfo, tree, data);
 	}
+	ws_debug_printf("LINX/TCP: fallback mode for frame %u\n", pinfo->num);
 	return tvb_captured_length(tvb);
 }
 
