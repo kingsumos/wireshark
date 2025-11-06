@@ -272,14 +272,6 @@ static const value_string linx_conn_cmd[] = {
 	{ 0,	NULL}
 };
 
-static unsigned
-get_linx_tcp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset _U_, void *data _U_)
-{
-	/* PDU len = 16-byte header + size field at offset+12 */
-	guint32 plen = tvb_get_ntohl(tvb, offset + 12);
-	return 16 + plen;
-}
-
 static int
 dissect_linx(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)
 {
@@ -856,11 +848,18 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 	int size;
 	int type;
 
-	/* Show name in protocol column */
-	col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
-
 	/* Clear out stuff in the info column */
 	col_clear(pinfo->cinfo, COL_INFO);
+
+	/* Safeguard: If not enough for header, skip dissection (deseg will handle) */
+	if (tvb_reported_length(tvb) < 16) {
+		col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
+		col_append_str(pinfo->cinfo, COL_INFO, "(partial header)");
+		return 0;  /* No dissection; let tcp_dissect_pdus retry */
+	}
+
+	/* Show name in protocol column */
+	col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
 
 	dword   = tvb_get_ntohl(tvb, 0);
 	version = (dword >> 16) & 0xFF;
@@ -960,13 +959,21 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_peer_linkaddr, tvb, offset, -1, ENC_BIG_ENDIAN);
-					offset += tvb_strnlen(tvb, offset, -1);
+					offset += 4;
 					break;
 				default:
 					/* No known Message type */
 					expert_add_info(pinfo, msg_item, &ei_linx_tcp_rlnh_msg);
 					break;
 			}
+
+			/* Consume any remaining padding to end of payload (silently, no display) */
+			guint total_payload_len = tvb_get_ntohl(tvb, 12);
+			payloadsize = total_payload_len - (offset - 16);
+			if (payloadsize > 0) {
+				offset += payloadsize;
+			}
+
 		} else {
 			/* User payload */
 			payloadsize = size-offset;
@@ -983,11 +990,24 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 		offset += payloadsize;
 	}
 
-	/* Optional: Expert info if offset != tvb_reported_length(tvb) */
-	if (offset != tvb_reported_length(tvb)) {
+	/* Expert info if offset != tvb_reported_length(tvb) */
+	if (linx_tcp_desegment && offset != tvb_reported_length(tvb)) {
 		expert_add_info_format(pinfo, ti, &ei_linx_tcp_rlnh_msg, "Dissection ended prematurely (offset=%u, len=%u)", offset, tvb_reported_length(tvb));
 	}
 	return tvb_captured_length(tvb);
+}
+
+static unsigned
+get_linx_tcp_pdu_len(packet_info *pinfo _U_, tvbuff_t *tvb, int offset _U_, void *data _U_)
+{
+	guint avail = tvb_captured_length(tvb);
+	if (avail < 16) {
+		/* Partial header: Force desegmentation until full header available */
+		return 16;
+	}
+	/* Full header: PDU len = 16 + size field at offset+12 */
+	guint32 plen = tvb_get_ntohl(tvb, offset + 12);
+	return 16 + plen;
 }
 
 static int
@@ -997,7 +1017,13 @@ dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 		tcp_dissect_pdus(tvb, pinfo, tree, linx_tcp_desegment, 0,
 						 get_linx_tcp_pdu_len, dissect_linx_tcp_pdu, NULL);
 	} else {
-		/* Fallback: Single-PDU mode (original behavior) */
+		/* Fallback: Single-PDU mode; guard partials */
+		if (tvb_reported_length(tvb) < 16) {
+			col_set_str(pinfo->cinfo, COL_PROTOCOL, "LINX/TCP");
+			col_append_str(pinfo->cinfo, COL_INFO, "(partial header)");
+			return 0;
+		}
+		/* Original behavior */
 		dissect_linx_tcp_pdu(tvb, pinfo, tree, data);
 	}
 	return tvb_captured_length(tvb);
