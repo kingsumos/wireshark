@@ -138,7 +138,7 @@ static int hf_linx_tcp_rlnh_peer_linkaddr;
 static int hf_linx_tcp_rlnh_feat_neg_str;
 static int hf_linx_tcp_rlnh_msg_reserved;
 static int hf_linx_tcp_payload;
-
+static int hf_linx_tcp_conn_feat_neg_str;
 
 static int rlnh_version;
 
@@ -848,8 +848,8 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 	proto_tree *rlnh_header_tree;
 	int payloadsize;
 	int version;
-	int size;
 	int type;
+	guint32 payload_len;
 
 	ws_debug_printf("LINX/TCP PDU: entering frame %u, reported %u, captured %u\n", pinfo->num, tvb_reported_length(tvb), tvb_captured_length(tvb));
 
@@ -863,13 +863,7 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 	version = (dword >> 16) & 0xFF;
 	type    = (dword >> 24) & 0xFF;
 
-	/* size of linx tcp cm header */
-	size    = 16;
-
-	if (type == 0x55) {
-		dword  = tvb_get_ntohl(tvb, 12);
-		size  += (dword & 0xFFFFFFFF);
-	}
+	payload_len = tvb_get_ntohl(tvb, 12);
 
 	col_append_fstr(pinfo->cinfo, COL_INFO, "tcpcm:%s ", val_to_str_const(type, linx_short_tcp_names, "unknown"));
 
@@ -956,7 +950,7 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 				case RLNH_PUBLISH_PEER:
 					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_src_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
-					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_peer_linkaddr, tvb, offset, -1, ENC_BIG_ENDIAN);
+					proto_tree_add_item(rlnh_header_tree, hf_linx_tcp_rlnh_peer_linkaddr, tvb, offset, 4, ENC_BIG_ENDIAN);
 					offset += 4;
 					break;
 				default:
@@ -966,26 +960,28 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 			}
 
 			/* Consume any remaining padding to end of payload (silently, no display) */
-			guint total_payload_len = tvb_get_ntohl(tvb, 12);
-			payloadsize = total_payload_len - (offset - 16);
+			payloadsize = payload_len - (offset - 16);
 			if (payloadsize > 0) {
 				offset += payloadsize;
 			}
 
 		} else {
 			/* User payload */
-			payloadsize = size-offset;
-			if (payloadsize > 0) {  /* Handles zero-length */
-				proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payloadsize, ENC_NA);
-				offset += payloadsize;  /* Added: Advance to end */
+			if (payload_len > 0) {  /* Handles zero-length */
+				proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payload_len, ENC_NA);
+				offset += payload_len;
 			}
 		}
 	}
-	/* For non-UDATA (e.g., CONN/PING/PONG), if size >0, add payload similarly */
-	else if (size > 16) {
-		payloadsize = size - offset;
-				proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payloadsize, ENC_NA);
-		offset += payloadsize;
+	/* For non-UDATA (e.g., CONN/PING/PONG), if payload_len >0, add payload similarly */
+	else if (payload_len > 0) {
+		if (type == 0x43) {  /* Connection msg: null-terminated feature negotiation string */
+			proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_conn_feat_neg_str, tvb, offset, -1, ENC_ASCII|ENC_NA);
+			offset += tvb_strnlen(tvb, offset, payload_len) + 1;
+		} else {
+			proto_tree_add_item(linx_tcp_tree, hf_linx_tcp_payload, tvb, offset, payload_len, ENC_NA);
+			offset += payload_len;
+		}
 	}
 
 	/* Expert info if offset != tvb_reported_length(tvb) */
@@ -993,7 +989,7 @@ dissect_linx_tcp_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* 
 		expert_add_info_format(pinfo, ti, &ei_linx_tcp_rlnh_msg, "Dissection ended prematurely (offset=%u, len=%u)", offset, tvb_reported_length(tvb));
 	}
 
-	ws_debug_printf("LINX/TCP PDU: entering frame %u, reported %u, captured %u\n", pinfo->num, tvb_reported_length(tvb), tvb_captured_length(tvb));
+	ws_debug_printf("LINX/TCP PDU: exiting frame %u\n", pinfo->num);
 
 	return tvb_captured_length(tvb);
 }
@@ -1043,7 +1039,6 @@ dissect_linx_tcp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data
 		/* Original behavior */
 		dissect_linx_tcp_pdu(tvb, pinfo, tree, data);
 	}
-	ws_debug_printf("LINX/TCP: fallback mode for frame %u\n", pinfo->num);
 	return tvb_captured_length(tvb);
 }
 
@@ -1108,6 +1103,9 @@ proto_register_linx_tcp(void)
 		},
 		{ &hf_linx_tcp_rlnh_feat_neg_str,
 			{ "RLNH Feature Negotiation String", "linxtcp.rlnh_feat_neg_str", FT_STRINGZ, BASE_NONE, NULL, 0x0, NULL, HFILL },
+		},
+		{ &hf_linx_tcp_conn_feat_neg_str,
+			{ "Feature Negotiation String", "linxtcp.conn_feat_neg_str", FT_STRINGZ, BASE_NONE, NULL, 0x0, NULL, HFILL },
 		},
 		{ &hf_linx_tcp_payload,
 			{ "Payload", "linxtcp.payload", FT_BYTES, BASE_NONE, NULL, 0x0, NULL, HFILL },
